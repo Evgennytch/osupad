@@ -141,23 +141,6 @@ py -m unittest -v test_debounce.py
 
 При публикации укажите версию Arduino core, USB Stack и версию конфигуратора. Частота 1000 Гц задаёт целевую частоту сканирования GPIO. Интервал HID endpoint составляет 1 мс.
 
-## Публикация обновления на GitHub
-
-Текст для страницы релиза подготовлен в [GITHUB_RELEASE.md](GITHUB_RELEASE.md).
-
-В PowerShell из папки проекта проверьте изменения и подготовьте коммит.
-
-```powershell
-git status
-git diff --stat
-git add -- README.md GITHUB_RELEASE.md SHA256SUMS.txt app.py buildprog.py desktop_features.py startup_update.py version.txt main.cpp code_for_RP2040.cpp osupad/osupad.ino release test_desktop_features.py test_startup_update.py
-git diff --cached --stat
-git commit -m "Release v1.3.0: latency monitor and configurator improvements"
-git push origin main
-```
-
-После отправки откройте GitHub → Releases → Draft a new release. Укажите тег `v1.3.0`, вставьте текст из `GITHUB_RELEASE.md` до разделителя и прикрепите файлы, перечисленные в конце `GITHUB_RELEASE.md`.
-
 ## Лицензия
 
 Проект распространяется по лицензии MIT. Текст находится в [LICENCE.txt](LICENCE.txt).
