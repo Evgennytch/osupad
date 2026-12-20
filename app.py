@@ -10,6 +10,8 @@ import re
 import threading
 import time
 import queue
+from desktop_features import Preferences, SpeedMeter, SpeedOverlay, open_settings, theme_widgets, selected_count, parse_latency
+from startup_update import refresh_startup
 import tkinter as tk
 from tkinter import messagebox
 
@@ -38,12 +40,25 @@ class KeypadApplication(ctk.CTk):
         self.last_search = 0.0
         self.tray_icon = None
         self.is_exiting = False
+        self.hidden_in_tray = False
+        self.prefs = Preferences()
+        self.meter = SpeedMeter()
+        self.overlay = SpeedOverlay(self)
+        self.last_count_request = 0.0
+        self.count_supported = None
+        self.count_protocol = "counts"
+        self.latency_active = False
+        self.latency_started = False
+        self.latency_data = None
+        self.latency_render = None
+        self.latency_message = "Выберите этапы и начните замер."
+        self.last_latency_request = 0.0
         self.io_queue = queue.Queue()
+        self.rx_queue = queue.Queue()
         self.io_thread = threading.Thread(target=self.serial_worker, daemon=True)
         self.io_thread.start()
         self.selected_device = None
         self.tx_queue = queue.Queue()
-        self.rx_queue = queue.Queue()
         self.connect_request = None
         self.port_snapshot = []
 
@@ -57,13 +72,21 @@ class KeypadApplication(ctk.CTk):
         self.status = ctk.StringVar(value="Поиск RP2040-Zero…")
 
         self._build_ui()
+        self.apply_appearance()
+        self.overlay.refresh()
+        self.bind("<Unmap>", self.on_unmap, add="+")
         self._start_tray()
         self.after(200, self.connection_tick)
 
     def _build_ui(self):
-        frame = ctk.CTkFrame(self)
+        frame = self.main_frame = ctk.CTkFrame(self)
         frame.pack(fill="both", expand=True, padx=16, pady=16)
-        ctk.CTkLabel(frame, text="osu! keypad", font=ctk.CTkFont(size=24, weight="bold")).pack(pady=(14, 10))
+        header = ctk.CTkFrame(frame, fg_color="transparent")
+        header.pack(fill="x", padx=18, pady=(14, 4))
+        ctk.CTkLabel(header, text="osu! keypad", font=ctk.CTkFont(size=24, weight="bold")).pack(side="left")
+        ctk.CTkButton(header, text="Настройки", width=100, command=lambda: open_settings(self)).pack(side="right")
+        self.speed_label = ctk.CTkLabel(frame, text="Скорость · —", font=ctk.CTkFont(size=18, weight="bold"))
+        self.speed_label.pack(pady=(0, 6))
 
         port_row = ctk.CTkFrame(frame, fg_color="transparent")
         port_row.pack(fill="x", padx=18, pady=5)
@@ -110,6 +133,47 @@ class KeypadApplication(ctk.CTk):
         ctk.CTkButton(frame, text="Применить и сохранить", height=40, command=self.apply_config).pack(fill="x", padx=18, pady=(8, 6))
         ctk.CTkLabel(frame, textvariable=self.status, text_color=("#555555", "#bbbbbb")).pack(pady=(2, 10))
         self.update_labels()
+
+    def speed_text(self):
+        legacy_subset = self.count_protocol == "count" and not all(self.prefs.data["count_keys"])
+        if not self.connected_name or self.count_supported is False or legacy_subset:
+            return "— " + self.prefs.data["metric"]
+        return self.meter.display(self.prefs.data["metric"])
+
+    def render_latency(self):
+        if self.latency_render:
+            self.latency_render()
+
+    def set_latency_monitor(self, enabled):
+        if enabled:
+            self.latency_data = None
+        if enabled and self.connected_name:
+            self.latency_active = True
+            self.latency_started = False
+            self.latency_message = "Запуск замера…"
+            self.io_queue.put(("write", "START_LATENCY"))
+        else:
+            if self.latency_active and self.connected_name:
+                self.io_queue.put(("write", "STOP_LATENCY"))
+            self.latency_active = False
+            self.latency_started = False
+            self.latency_message = "Подключите кейпад." if enabled else "Замер остановлен."
+        self.render_latency()
+
+    def apply_appearance(self):
+        palette = self.prefs.palette()
+        self.configure(fg_color=palette["bg"])
+        self.main_frame.configure(fg_color=palette["panel"])
+        theme_widgets(self.main_frame, palette)
+        self.speed_label.configure(text="Скорость · " + self.speed_text())
+
+    def on_unmap(self, event):
+        if event.widget is self and not self.is_exiting:
+            self.after_idle(self.minimize_to_tray)
+
+    def minimize_to_tray(self):
+        if self.state() == "iconic":
+            self.hide_to_tray()
 
     def update_labels(self):
         value = self.debounce.get()
@@ -205,11 +269,17 @@ class KeypadApplication(ctk.CTk):
                 self.connect_selected()
             elif kind == "identified":
                 self.connected_name = payload
+                self.meter.reset()
+                self.count_supported = None
+                self.count_protocol = "counts"
+                self.last_count_request = 0.0
                 self.connect_request = payload
                 self.status.set(f"Подключено: {payload}")
                 self.io_queue.put(("write", "GET_CONFIG"))
             elif kind == "disconnected":
                 self.connected_name = None
+                self.meter.reset()
+                self.set_latency_monitor(False)
                 self.connect_request = None
                 self.status.set(f"Соединение потеряно: {payload}")
             elif kind == "error":
@@ -218,6 +288,57 @@ class KeypadApplication(ctk.CTk):
                 self.status.set(f"Ошибка Serial: {payload}")
             elif kind == "line":
                 line = payload
+                if line == "LATENCY_STARTED":
+                    if self.latency_active:
+                        self.latency_started = True
+                        self.last_latency_request = 0.0
+                        self.latency_message = "Нажмите кнопки кейпада."
+                        self.render_latency()
+                    continue
+                if line.startswith("LATENCY:"):
+                    if self.latency_active:
+                        data = parse_latency(line)
+                        if data:
+                            self.latency_data = data
+                            self.render_latency()
+                    continue
+                if line == "LATENCY_STOPPED" and self.latency_active:
+                    self.set_latency_monitor(False)
+                    self.latency_message = "Замер прерван. Запустите его снова."
+                    self.render_latency()
+                    continue
+                if line == "ERR:UNKNOWN_COMMAND" and self.latency_active and not self.latency_started and self.count_supported is not None:
+                    self.latency_active = False
+                    self.latency_message = "Обновите прошивку для монитора задержки."
+                    self.render_latency()
+                    continue
+                if line.startswith("COUNTS:"):
+                    try:
+                        counts = [int(value) for value in line[7:].split(",")]
+                        if len(counts) == 3 and all(0 <= value <= 0xffffffff for value in counts):
+                            self.count_supported = True
+                            self.count_protocol = "counts"
+                            self.meter.update(selected_count(counts, self.prefs.data["count_keys"]))
+                    except ValueError:
+                        pass
+                    continue
+                if line.startswith("COUNT:"):
+                    try:
+                        count = int(line[6:])
+                        if 0 <= count <= 0xffffffff:
+                            self.count_supported = True
+                            if all(self.prefs.data["count_keys"]):
+                                self.meter.update(count)
+                    except ValueError:
+                        pass
+                    continue
+                if line == "ERR:UNKNOWN_COMMAND" and self.count_supported is None and self.connected_name:
+                    if self.count_protocol == "counts":
+                        self.count_protocol = "count"
+                        self.io_queue.put(("write", "GET_COUNT"))
+                    else:
+                        self.count_supported = False
+                    continue
                 match = CONFIG_PATTERN.match(line)
                 if match:
                     data = [int(value) for value in match.groups()]
@@ -245,7 +366,8 @@ class KeypadApplication(ctk.CTk):
         while not self.is_exiting:
             try:
                 try:
-                    action, payload = self.io_queue.get(timeout=0.02)
+                    idle_timeout = 0.2 if self.hidden_in_tray and self.prefs.data["game_mode"] else 0.05
+                    action, payload = self.io_queue.get(timeout=min(idle_timeout, self.prefs.data["refresh_ms"] / 4000))
                     if action == "connect":
                         if port:
                             port.close()
@@ -272,7 +394,7 @@ class KeypadApplication(ctk.CTk):
                 except queue.Empty:
                     pass
                 if port and port.is_open:
-                    data = port.read(port.in_waiting or 1)
+                    data = port.read(port.in_waiting) if port.in_waiting else b""
                     if data:
                         pending.extend(data)
                         while b"\n" in pending:
@@ -301,12 +423,26 @@ class KeypadApplication(ctk.CTk):
 
     def connection_tick(self):
         self.read_serial()
-        if time.monotonic() - self.last_search > 2:
-            self.last_search = time.monotonic()
+        now = time.monotonic()
+        economical = self.hidden_in_tray and self.prefs.data["game_mode"]
+        if now - self.last_search > (8 if economical else 2):
+            self.last_search = now
             if not self.connected_name and not self.connect_request:
                 self.refresh_ports()
+        interval = self.prefs.data["refresh_ms"] / 1000
+        if self.connected_name and self.count_supported is not False and now - self.last_count_request >= interval:
+            self.last_count_request = now
+            self.io_queue.put(("write", "GET_COUNTS" if self.count_protocol == "counts" else "GET_COUNT"))
+        if self.connected_name and self.latency_active and self.latency_started and now - self.last_latency_request >= 1:
+            self.last_latency_request = now
+            self.io_queue.put(("write", "GET_LATENCY"))
+        speed = "Скорость · " + self.speed_text()
+        if not economical and self.speed_label.cget("text") != speed:
+            self.speed_label.configure(text=speed)
+        if self.prefs.data["overlay"]:
+            self.overlay.refresh()
         if not self.is_exiting:
-            self.after(50, self.connection_tick)
+            self.after(min(500 if economical else 100, self.prefs.data["refresh_ms"] // 2), self.connection_tick)
 
     def _make_tray_image(self):
         image = Image.new("RGB", (64, 64), (30, 30, 35))
@@ -324,9 +460,12 @@ class KeypadApplication(ctk.CTk):
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
     def hide_to_tray(self):
+        self.hidden_in_tray = True
         self.withdraw()
 
     def show_window(self):
+        self.hidden_in_tray = False
+        self.speed_label.configure(text="Скорость · " + self.speed_text())
         self.deiconify()
         self.lift()
         self.attributes("-topmost", True)
@@ -334,6 +473,8 @@ class KeypadApplication(ctk.CTk):
         self.focus_force()
 
     def exit_application(self):
+        if self.latency_active:
+            self.io_queue.put(("write", "STOP_LATENCY"))
         self.is_exiting = True
         self.io_queue.put(("stop", None))
         if self.tray_icon:
@@ -343,4 +484,5 @@ class KeypadApplication(ctk.CTk):
 
 
 if __name__ == "__main__":
+    refresh_startup()
     KeypadApplication().mainloop()

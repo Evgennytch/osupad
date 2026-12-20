@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 
@@ -23,6 +24,7 @@ try:
         "--specpath=build/release",
         f"--icon={os.path.join(project_dir, 'osu_keypad.ico')}",
         f"--add-data={ctk_path};customtkinter/",
+        f"--add-data={os.path.join(project_dir, 'version.txt')};.",
         "--collect-all",
         "customtkinter",
         "--hidden-import=serial",
@@ -32,6 +34,7 @@ try:
 
     print("Собираем EXE с полной упакованой serial-библиотекой...")
     subprocess.run(cmd, check=True)
+    shutil.copyfile(os.path.join(project_dir, "version.txt"), os.path.join(project_dir, "release", "version.txt"))
     print("\nГотово: release/osupad.exe")
 
 except Exception as e:

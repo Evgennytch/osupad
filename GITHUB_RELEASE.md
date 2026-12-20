@@ -1,13 +1,28 @@
-# GitHub repository and first release
+# osu! keypad v1.3.0
 
-Suggested repository description:
+Обновление конфигуратора Windows и прошивки для Waveshare RP2040-Zero.
 
-> Three-button osu! USB HID keypad for Waveshare RP2040-Zero, with Arduino firmware and a Windows configurator.
+## Что нового
 
-Suggested topics: `osu`, `keypad`, `rp2040`, `arduino`, `tinyusb`, `hid`, `customtkinter`.
+- Добавлены темы оформления и выбор собственных цветов интерфейса.
+- Оверлей KPS/WPM поддерживает настройку шрифта, размера, прозрачности и положения. Позицию можно сбросить в настройках.
+- Для скорости доступны выбор кнопок K1–K3 и интервал обновления 100–2000 мс.
+- Добавлен монитор задержки с выбором этапов и кнопок. Показывает среднее и максимальное время внутри RP2040.
+- Сворачивание и закрытие окна отправляют приложение в трей. Экономный режим сохраняет работу счётчика скорости.
+- При запуске более новой версии EXE обновляется уже включённый автозапуск Windows.
 
-Suggested first release title: **v1.0.0 — Firmware and Windows configurator**
+## Установка
 
-Attach `release/osupad.exe` to the GitHub Release. The repository also contains the executable for convenient download. Mention the Arduino core and USB Stack settings in the release notes. Do not describe 1000 Hz as a measured USB report rate; it configures the GPIO scan target.
+1. Скачайте `osupad.exe` из раздела Assets.
+2. Загрузите актуальную прошивку `osupad/osupad.ino` через Arduino IDE. Выберите Waveshare RP2040 Zero и USB Stack Adafruit TinyUSB. Установите Adafruit NeoPixel.
+3. Запустите EXE и выберите «Автопоиск» или COM-порт платы.
+4. Откройте «Настройки», чтобы включить оверлей, выбрать кнопки скорости или запустить монитор задержки.
 
-There is no license file yet. Choose a project license before accepting outside contributions or granting reuse rights.
+Для первоначального включения автозапуска скачайте рядом с EXE файлы `enable_autostart.bat`, `remove_autostart.bat`, `setup_autostart.ps1` и `version.txt`. Запустите `enable_autostart.bat`.
+
+## Важно
+
+Для раздельного подсчёта кнопок и монитора задержки нужна новая прошивка. Монитор измеряет интервалы сканирования и время обработки внутри RP2040 до принятия HID-отчёта USB-стеком. Задержка доставки на ПК и реакция игры в показания не входят.
+
+Контрольная сумма EXE находится в `SHA256SUMS.txt`.
+

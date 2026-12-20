@@ -43,9 +43,32 @@ Config config;
 bool physicalPressed[3] = {false, false, false};
 bool debouncedPressed[3] = {false, false, false};
 uint32_t rawChangedAtUs[3] = {0, 0, 0};
+uint32_t pressCounts[3] = {0, 0, 0}; // Reset on reboot.
 bool keyboardDirty = true;
 uint32_t nextScanUs = 0;
 bool ledPending = false;
+
+// Optional measurements begin at the last observed GPIO level change.
+struct TimingStat {
+  uint32_t count;
+  uint64_t sum;
+  uint32_t maximum;
+  void add(uint32_t value) {
+    ++count;
+    sum += value;
+    if (value > maximum) maximum = value;
+  }
+  uint32_t average() const { return count ? static_cast<uint32_t>(sum / count) : 0; }
+};
+struct KeyTiming {
+  TimingStat debounce, submission, total;
+};
+TimingStat scanTiming = {};
+KeyTiming keyTiming[3] = {};
+bool latencyEnabled = false;
+bool timingPending[3] = {};
+uint32_t pressObservedUs[3] = {}, pressDebouncedUs[3] = {};
+uint32_t previousScanUs = 0, lastLatencyQueryUs = 0;
 
 char commandBuffer[160];
 uint8_t commandLength = 0;
@@ -133,6 +156,13 @@ bool asciiToHid(uint8_t ascii, uint8_t &usage, uint8_t &modifier) {
 
 void scanKeys() {
   const uint32_t now = micros();
+  if (latencyEnabled) {
+    if (static_cast<uint32_t>(now - lastLatencyQueryUs) > 10000000UL) latencyEnabled = false;
+    else {
+      if (previousScanUs) scanTiming.add(static_cast<uint32_t>(now - previousScanUs));
+      previousScanUs = now;
+    }
+  }
   const uint32_t debounceUs = static_cast<uint32_t>(config.debounceMs) * 1000UL;
   for (uint8_t i = 0; i < 3; ++i) {
     const bool rawPressed = digitalRead(KEY_PINS[i]) == LOW;
@@ -146,6 +176,14 @@ void scanKeys() {
     if (physicalPressed[i] != debouncedPressed[i] &&
         (debounceUs == 0 || static_cast<uint32_t>(now - rawChangedAtUs[i]) >= debounceUs)) {
       debouncedPressed[i] = physicalPressed[i];
+      if (debouncedPressed[i]) {
+        ++pressCounts[i];
+        if (latencyEnabled) {
+          pressObservedUs[i] = rawChangedAtUs[i];
+          pressDebouncedUs[i] = now;
+          timingPending[i] = true;
+        }
+      } else timingPending[i] = false;
       keyboardDirty = true;
     }
   }
@@ -162,7 +200,19 @@ void sendKeyboardReport() {
       report.modifier |= modifier;
     }
   }
-  if (usb_hid.sendReport(0, &report, sizeof(report))) keyboardDirty = false;
+  if (usb_hid.sendReport(0, &report, sizeof(report))) {
+    keyboardDirty = false;
+    if (latencyEnabled) {
+      const uint32_t sentUs = micros();
+      for (uint8_t i = 0; i < 3; ++i) {
+        if (!timingPending[i] || !debouncedPressed[i]) continue;
+        keyTiming[i].debounce.add(static_cast<uint32_t>(pressDebouncedUs[i] - pressObservedUs[i]));
+        keyTiming[i].submission.add(static_cast<uint32_t>(sentUs - pressDebouncedUs[i]));
+        keyTiming[i].total.add(static_cast<uint32_t>(sentUs - pressObservedUs[i]));
+        timingPending[i] = false;
+      }
+    }
+  }
 }
 
 void printConfig() {
@@ -179,6 +229,40 @@ bool parseUnsigned(const char *text, unsigned long &result) {
 }
 
 void processCommand(char *line) {
+  if (strcmp(line, "START_LATENCY") == 0) {
+    scanTiming = {};
+    for (uint8_t i = 0; i < 3; ++i) { keyTiming[i] = {}; timingPending[i] = false; }
+    previousScanUs = 0;
+    lastLatencyQueryUs = micros();
+    latencyEnabled = true;
+    Serial.println("LATENCY_STARTED");
+    return;
+  }
+  if (strcmp(line, "STOP_LATENCY") == 0) { latencyEnabled = false; return; }
+  if (strcmp(line, "GET_LATENCY") == 0) {
+    if (!latencyEnabled) { Serial.println("LATENCY_STOPPED"); return; }
+    lastLatencyQueryUs = micros();
+    Serial.printf("LATENCY:%lu,%lu,%lu", static_cast<unsigned long>(scanTiming.count),
+                  static_cast<unsigned long>(scanTiming.average()), static_cast<unsigned long>(scanTiming.maximum));
+    for (uint8_t i = 0; i < 3; ++i) {
+      const KeyTiming &t = keyTiming[i];
+      Serial.printf(";%lu,%lu,%lu,%lu,%lu,%lu,%lu", static_cast<unsigned long>(t.total.count),
+                    static_cast<unsigned long>(t.debounce.average()), static_cast<unsigned long>(t.debounce.maximum),
+                    static_cast<unsigned long>(t.submission.average()), static_cast<unsigned long>(t.submission.maximum),
+                    static_cast<unsigned long>(t.total.average()), static_cast<unsigned long>(t.total.maximum));
+    }
+    Serial.println();
+    return;
+  }
+  if (strcmp(line, "GET_COUNTS") == 0) {
+    Serial.printf("COUNTS:%lu,%lu,%lu\n", static_cast<unsigned long>(pressCounts[0]),
+                  static_cast<unsigned long>(pressCounts[1]), static_cast<unsigned long>(pressCounts[2]));
+    return;
+  }
+  if (strcmp(line, "GET_COUNT") == 0) {
+    Serial.printf("COUNT:%lu\n", static_cast<unsigned long>(pressCounts[0] + pressCounts[1] + pressCounts[2]));
+    return;
+  }
   if (strcmp(line, "GET_CONFIG") == 0) { printConfig(); return; }
   if (strcmp(line, "PING") == 0) { Serial.println("PONG"); return; }
   if (strncmp(line, "SET:", 4) != 0) { Serial.println("ERR:UNKNOWN_COMMAND"); return; }
